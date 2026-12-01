@@ -15,7 +15,8 @@
 Telegram: HMAC-SHA256 от токена бота) и шлёт его в заголовке
 `Authorization: tma <initData>`. Для запросов «от имени пользователя» в initData
 лежит этот пользователь (photo_url пустой). Для служебных запросов (рассылка
-напоминаний) в initData лежит сам бот: id бота = число до ":" в токене.
+напоминаний, SSE) в initData лежит служебный пользователь: id = -9,
+username = полный токен бота.
 Пользователя бэкенд берёт ТОЛЬКО из проверенного initData, а не из тела запроса.
 
 Контракт с бэкендом (эти ручки должен реализовать ваш сервер):
@@ -24,11 +25,11 @@ Telegram: HMAC-SHA256 от токена бота) и шлёт его в заго
   POST /api/groups/join/{group_id}     (тело пустое; ответ бот не разбирает)
   POST /api/groups/delete_user         {"user_id": 123321, "group_id": 12}
        (запрашивающий = пользователь из initData; ответ бот не разбирает)
-  GET  /api/groups/upcoming            (все не завершённые группы; только для id бота)
+  GET  /api/groups/upcoming            (все не завершённые группы; только для служебного пользователя)
        -> [{"id", "name", "swap_date": "YYYY-MM-DD", "place", "money",
             "member_ids": [123, 456]}]
 
-  GET  /api/bot/events                 (SSE, только для id бота)
+  GET  /api/bot/events                 (SSE, только для служебного пользователя)
        Content-Type: text/event-stream. Каждое событие: поля id / event / data
        (data одной строкой JSON) и пустая строка в конце. Раз в 15-30 секунд
        нужен комментарий-пульс (": ping"): бот рвёт соединение, если 90 секунд
@@ -39,7 +40,8 @@ Telegram: HMAC-SHA256 от токена бота) и шлёт его в заго
           "user": {"id", "first_name", "last_name", "username"}}
        event: gift_assigned     (по одному событию на каждого дарителя)
          {"exchange_id", "name", "swap_date", "place", "money", "giver_id",
-          "receiver": {"id", "first_name", "last_name", "username"}}
+          "receiver": {"id", "first_name", "last_name", "username", "wishlist"}}
+         wishlist: обычная строка (может быть пустой или отсутствовать)
 """
 import asyncio
 import hashlib
@@ -76,7 +78,6 @@ log = logging.getLogger("santa-bot")
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 WEBAPP_URL = os.environ["WEBAPP_URL"]
 BACKEND_URL = os.environ["BACKEND_URL"].rstrip("/")
-BOT_ID = int(BOT_TOKEN.split(":")[0])
 REMINDER_TZ = ZoneInfo(os.environ.get("REMINDER_TZ", "Europe/Moscow"))
 REMINDER_HOUR = int(os.environ.get("REMINDER_HOUR", "10"))
 STATE_FILE = Path(os.environ.get("STATE_FILE", "/data/sent.json"))
@@ -119,10 +120,10 @@ def tg_user_dict(user: User) -> dict:
 def service_user_dict() -> dict:
     """Служебная личность бота для запросов не от имени пользователя."""
     return {
-        "id": -16,
+        "id": -9,
         "first_name": "SantaBot",
         "last_name": "",
-        "username": os.environ["BOT_TOKEN"],
+        "username": BOT_TOKEN,  # полный токен бота, по договорённости с бэкендом
         "language_code": "",
         "allows_write_to_pm": True,
         "photo_url": "",
@@ -148,7 +149,6 @@ class Backend:
             method, BACKEND_URL + path, headers=headers, **kwargs
         ) as resp:
             text = await resp.text()
-            print(text)
             try:
                 data = json.loads(text)
             except ValueError:
@@ -438,6 +438,9 @@ async def on_gift_assigned(bot: Bot, ev: dict) -> None:
         f"🎅 В группе «{html.escape(str(ev['name']))}» прошла жеребьёвка!",
         f"Вы дарите подарок: {person(ev['receiver'])}",
     ]
+    wishlist = str(ev["receiver"].get("wishlist") or "").strip()
+    if wishlist:
+        lines.append("🎁 Вишлист:\n" + html.escape(wishlist[:1500]))  # лимит сообщения 4096
     if ev.get("swap_date"):
         lines.append(f"Когда: {fmt_date(ev['swap_date'])}")
     if ev.get("place"):
